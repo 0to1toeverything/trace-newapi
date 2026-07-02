@@ -1,0 +1,37 @@
+name: trace-llm-proxy
+
+services:
+  trace-llm-proxy:
+    build: .
+    container_name: trace-llm-proxy
+    restart: unless-stopped
+    user: "${TRACE_PROXY_CONTAINER_USER:-0:0}"
+    ports:
+      - "${TRACE_PROXY_BIND_HOST:-127.0.0.1}:${TRACE_PROXY_PORT:-45003}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./traces:/app/traces
+    environment:
+      LISTEN_ADDR: ":8080"
+      UPSTREAM_BASE_URL: "${UPSTREAM_BASE_URL:-http://new-api:3000}"
+      TRACE_FILE_ENABLED: "${TRACE_FILE_ENABLED:-true}"
+      TRACE_LOG_DIR: "${TRACE_LOG_DIR:-/app/traces}"
+      TRACE_MAX_CAPTURE_BYTES: "${TRACE_MAX_CAPTURE_BYTES:-1048576}"
+      TRACE_QUEUE_SIZE: "${TRACE_QUEUE_SIZE:-256}"
+      TRACE_WORKERS: "${TRACE_WORKERS:-4}"
+      TRACE_CAPTURE_HEADERS: "${TRACE_CAPTURE_HEADERS:-false}"
+      TRACE_RECORD_ALL_PATHS: "${TRACE_RECORD_ALL_PATHS:-false}"
+      TRACE_AUTH_HASH_SALT: "${TRACE_AUTH_HASH_SALT:-}"
+      LANGFUSE_ENABLED: "${LANGFUSE_ENABLED:-false}"
+      LANGFUSE_HOST: "${LANGFUSE_HOST:-http://langfuse-langfuse-web-1:3000}"
+      LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-}"
+      LANGFUSE_SECRET_KEY: "${LANGFUSE_SECRET_KEY:-}"
+      LANGFUSE_ENVIRONMENT: "${LANGFUSE_ENVIRONMENT:-production}"
+    networks:
+      - new-api-network
+
+networks:
+  new-api-network:
+    external: true
+    name: new-api_new-api-network

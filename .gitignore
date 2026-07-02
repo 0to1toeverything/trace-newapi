@@ -1,0 +1,6 @@
+.env
+traces/
+tmp/
+*.log
+*.db
+trace-llm-proxy
