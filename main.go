@@ -67,6 +67,7 @@ type config struct {
 	AuthHashSalt        string
 	CaptureHeaders      bool
 	RecordAllPaths      bool
+	LangfuseSessionHeader string
 }
 
 type proxyServer struct {
@@ -107,6 +108,7 @@ type traceRecord struct {
 	ResponseBody        any                    `json:"response_body,omitempty"`
 	Usage               map[string]any         `json:"usage,omitempty"`
 	ProviderMetadata    map[string]string      `json:"provider_metadata,omitempty"`
+	SessionID           string                 `json:"session_id,omitempty"`
 	Extra               map[string]interface{} `json:"extra,omitempty"`
 	requestCapture      *captureBuffer
 	responseCapture     *captureBuffer
@@ -192,6 +194,7 @@ func loadConfig() (config, error) {
 		AuthHashSalt:        os.Getenv("TRACE_AUTH_HASH_SALT"),
 		CaptureHeaders:      envBool("TRACE_CAPTURE_HEADERS", false),
 		RecordAllPaths:      envBool("TRACE_RECORD_ALL_PATHS", false),
+		LangfuseSessionHeader: envString("LANGFUSE_SESSION_HEADER", "X-Langfuse-Session-Id"),
 	}, nil
 }
 
@@ -561,23 +564,28 @@ func (s *langfuseSink) Send(rec *traceRecord, environment string) error {
 		statusMessage = firstNonEmpty(rec.Error, http.StatusText(rec.Status))
 	}
 
+	traceBody := map[string]any{
+		"id":          rec.TraceID,
+		"name":        "llm-proxy " + rec.Method + " " + rec.Path,
+		"timestamp":   rec.StartedAt,
+		"userId":      rec.AuthHash,
+		"input":       input,
+		"output":      output,
+		"metadata":    metadata,
+		"environment": environment,
+		"tags":        []string{"trace-llm-proxy"},
+	}
+	if rec.SessionID != "" {
+		traceBody["sessionId"] = rec.SessionID
+	}
+
 	body := map[string]any{
 		"batch": []map[string]any{
 			{
 				"id":        newID(),
 				"timestamp": rec.StartedAt,
 				"type":      "trace-create",
-				"body": map[string]any{
-					"id":          rec.TraceID,
-					"name":        "llm-proxy " + rec.Method + " " + rec.Path,
-					"timestamp":   rec.StartedAt,
-					"userId":      rec.AuthHash,
-					"input":       input,
-					"output":      output,
-					"metadata":    metadata,
-					"environment": environment,
-					"tags":        []string{"trace-llm-proxy"},
-				},
+				"body":      traceBody,
 			},
 			{
 				"id":        newID(),
@@ -601,7 +609,6 @@ func (s *langfuseSink) Send(rec *traceRecord, environment string) error {
 			},
 		},
 	}
-
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -779,6 +786,18 @@ func fillRequestSummary(rec *traceRecord) {
 	}
 	if model, ok := body["model"].(string); ok {
 		rec.Model = model
+	}
+	// Also check request_body.session_id directly
+	if sid, ok := body["session_id"].(string); ok {
+		rec.SessionID = sid
+	}
+	if meta, ok := body["client_metadata"].(map[string]any); ok {
+		if sid, ok := meta["session_id"].(string); ok {
+			rec.SessionID = sid
+		}
+	}
+	if rec.SessionID == "" {
+		rec.SessionID = rec.AuthHash
 	}
 	if stream, ok := body["stream"].(bool); ok {
 		rec.Stream = &stream

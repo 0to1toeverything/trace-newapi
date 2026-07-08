@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS traces (
     usage_json      TEXT,
     provider_metadata_json TEXT,
     extra_json      TEXT,
+    session_id      TEXT,
     source_file     TEXT,
     source_line     INTEGER
 );
@@ -49,6 +50,7 @@ CREATE INDEX IF NOT EXISTS idx_started_at  ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_duration_ms ON traces(duration_ms);
 CREATE INDEX IF NOT EXISTS idx_auth_hash   ON traces(auth_hash);
 CREATE INDEX IF NOT EXISTS idx_error       ON traces(error);
+CREATE INDEX IF NOT EXISTS idx_session_id ON traces(session_id);
 """
 
 def safe_int(v):
@@ -132,6 +134,12 @@ for my $f (@files) {
         usage = to_json_str(rec.get("usage"))
         provider_meta = to_json_str(rec.get("provider_metadata"))
         extra = to_json_str(rec.get("extra"))
+        req_body_obj = rec.get("request_body")
+        session_id = None
+        if isinstance(req_body_obj, dict) and req_body_obj.get("session_id"):
+            session_id = req_body_obj["session_id"]
+        elif rec.get("session_id"):
+            session_id = rec["session_id"]
 
         stream_val = rec.get("stream")
         if stream_val is True:
@@ -165,6 +173,7 @@ for my $f (@files) {
             usage,
             provider_meta,
             extra,
+            session_id,
             None,
             None,
         ))
@@ -179,6 +188,7 @@ for my $f (@files) {
                     request_content_type, response_content_type,
                     request_body, response_body,
                     usage_json, provider_metadata_json, extra_json,
+                session_id,
                     source_file, source_line
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,
                           ?,?,?,
@@ -186,7 +196,7 @@ for my $f (@files) {
                           ?,?,
                           ?,?,
                           ?,?,?,
-                          ?,?)
+                          ?,?,?)
             """, batch)
             conn.commit()
             batch = []
@@ -202,6 +212,7 @@ for my $f (@files) {
                 request_content_type, response_content_type,
                 request_body, response_body,
                 usage_json, provider_metadata_json, extra_json,
+                session_id,
                 source_file, source_line
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,
                       ?,?,?,
@@ -209,7 +220,7 @@ for my $f (@files) {
                       ?,?,
                       ?,?,
                       ?,?,?,
-                      ?,?)
+                      ?,?,?)
         """, batch)
         conn.commit()
 

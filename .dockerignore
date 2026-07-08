@@ -2,3 +2,4 @@
 traces
 *.log
 tmp
+*.db

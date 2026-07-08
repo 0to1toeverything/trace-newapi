@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS traces (
     usage_json      TEXT,
     provider_metadata_json TEXT,
     extra_json      TEXT,
+    session_id      TEXT,
     source_file     TEXT,
     source_line     INTEGER
 );
@@ -78,6 +79,7 @@ CREATE INDEX IF NOT EXISTS idx_started_at  ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_duration_ms ON traces(duration_ms);
 CREATE INDEX IF NOT EXISTS idx_auth_hash   ON traces(auth_hash);
 CREATE INDEX IF NOT EXISTS idx_error       ON traces(error);
+CREATE INDEX IF NOT EXISTS idx_session_id ON traces(session_id);
 """
 
 # --------------- importer ---------------
@@ -119,6 +121,12 @@ def import_traces(trace_dir, db_path, progress_callback=None):
                     usage = rec.get("usage")
                     provider_meta = rec.get("provider_metadata")
                     extra = rec.get("extra")
+                    # Extract session_id from request_body or top-level field
+                    session_id = None
+                    if isinstance(req_body, dict) and req_body.get("session_id"):
+                        session_id = req_body["session_id"]
+                    elif rec.get("session_id"):
+                        session_id = rec["session_id"]
 
                     stream_val = rec.get("stream")
                     if stream_val is True:
@@ -137,6 +145,7 @@ def import_traces(trace_dir, db_path, progress_callback=None):
                             request_content_type, response_content_type,
                             request_body, response_body,
                             usage_json, provider_metadata_json, extra_json,
+                            session_id,
                             source_file, source_line
                         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,
                                   ?,?,?,
@@ -144,7 +153,7 @@ def import_traces(trace_dir, db_path, progress_callback=None):
                                   ?,?,
                                   ?,?,
                                   ?,?,?,
-                                  ?,?)
+                                  ?,?,?)
                     """, (
                         rec.get("trace_id"),
                         rec.get("started_at"),
@@ -169,6 +178,7 @@ def import_traces(trace_dir, db_path, progress_callback=None):
                         json.dumps(usage, ensure_ascii=False) if usage else None,
                         json.dumps(provider_meta, ensure_ascii=False) if provider_meta else None,
                         json.dumps(extra, ensure_ascii=False) if extra else None,
+                        session_id,
                         str(fpath),
                         lineno,
                     ))
@@ -277,6 +287,9 @@ def query_traces(db_path, params):
         conditions.append("response_body REGEXP ?")
         bindings.append(params["response_body_match"])
 
+    if params.get("session_id"):
+        conditions.append("session_id = ?")
+        bindings.append(params["session_id"])
     # Token count filtering requires parsing usage_json
     # We use JSON extraction in SQLite (stored as TEXT, we can use LIKE or json_extract)
     if params.get("min_input_tokens") is not None:
@@ -298,7 +311,7 @@ def query_traces(db_path, params):
     sort_field = params.get("sort_by", "started_at")
     sort_desc = params.get("sort_desc", True)
     allowed_fields = {"started_at", "duration_ms", "status", "model", "path",
-                      "request_bytes", "response_bytes", "trace_id"}
+                      "request_bytes", "response_bytes", "trace_id", "session_id"}
     if sort_field not in allowed_fields:
         sort_field = "started_at"
     order = "DESC" if sort_desc else "ASC"
@@ -488,6 +501,7 @@ def api_traces():
         "stream": flask.request.args.get("stream"),
         "request_body_match": flask.request.args.get("request_body_match"),
         "response_body_match": flask.request.args.get("response_body_match"),
+        "session_id": flask.request.args.get("session_id"),
         "sort_by": flask.request.args.get("sort_by", "started_at"),
         "sort_desc": flask.request.args.get("sort_desc", "true").lower() != "false",
         "limit": flask.request.args.get("limit", 100, type=int),
@@ -561,6 +575,14 @@ def api_paths():
         return {"error": "Database not found"}, 400
     return {"paths": query_unique_values(db, "path")}
 
+
+
+@app.route("/api/session_ids")
+def api_session_ids():
+    db = get_db_path()
+    if not db or not os.path.exists(db):
+        return {"error": "Database not found"}, 400
+    return {"session_ids": query_unique_values(db, "session_id")}
 
 @app.route("/api/stats")
 def api_stats():
@@ -770,6 +792,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <input type="checkbox" id="f-stream" onchange="applyFilters()">
         <label for="f-stream">Stream</label>
       </div>
+      <label>Session ID</label>
+      <select id="f-session-id" onchange="applyFilters()">
+        <option value="">All</option>
+      </select>
 
       <label>Body text search</label>
       <input type="text" id="f-resp-match" placeholder="Response regex" onchange="applyFilters()">
@@ -804,6 +830,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <th onclick="sortBy('started_at')" class="sorted">Time <span class="sort-icon">▼</span></th>
               <th onclick="sortBy('model')">Model</th>
               <th onclick="sortBy('path')">Path</th>
+              <th onclick="sortBy('session_id')">Session</th>
               <th onclick="sortBy('status')">Status</th>
               <th onclick="sortBy('duration_ms')">Duration</th>
               <th>Tokens</th>
@@ -866,6 +893,7 @@ function getFilters() {
     no_error: document.getElementById('f-no-error').checked || undefined,
     stream: document.getElementById('f-stream').checked || undefined,
     response_body_match: document.getElementById('f-resp-match').value || undefined,
+    session_id: document.getElementById('f-session-id').value || undefined,
     min_output_tokens: parseInt(document.getElementById('f-min-out-tok').value) || undefined,
   };
   // Clean up undefined values
@@ -947,7 +975,7 @@ async function loadTraces() {
 function renderTable(rows, total) {
   const tbody = document.getElementById('trace-table-body');
   if (!rows || rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7"><div class="empty-state"><h2>No matching traces</h2><p>Try adjusting filters</p></div></td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8"><div class="empty-state"><h2>No matching traces</h2><p>Try adjusting filters</p></div></td></tr>';
     document.getElementById('result-info').textContent = '0 results';
     document.getElementById('table-wrap').style.display = 'block';
     document.getElementById('btn-prev').disabled = true;
@@ -977,6 +1005,7 @@ function renderTable(rows, total) {
       <td style="font-size:11px;color:#64748b">${r.started_at ? r.started_at.substring(0, 19).replace('T', ' ') : '-'}</td>
       <td class="model" title="${r.model || ''}">${r.model || '-'}</td>
       <td class="path" title="${r.path || ''}">${r.path || '-'}</td>
+      <td style="font-size:11px;color:#64748b" title="${r.session_id || }">${r.session_id ? r.session_id.substring(0, 16) + (r.session_id.length > 16 ? ... : ) : -}</td>
       <td class="status ${statusClass}">${r.status}</td>
       <td class="duration">${dur}</td>
       <td style="font-size:11px;color:#64748b">${tokens}</td>
@@ -1020,6 +1049,7 @@ async function showDetail(rowId) {
       ['Status', r.status],
       ['Model', r.model],
       ['Stream', r.stream === 1 ? 'Yes' : r.stream === 0 ? 'No' : '-'],
+      ['Session ID', r.session_id],
       ['Auth Hash', r.auth_hash],
       ['Client IP', r.client_ip],
       ['Request Bytes', r.request_bytes],
@@ -1192,6 +1222,16 @@ async function init() {
 
     const pathSelect = document.getElementById('f-path');
     paths.paths.forEach(p => {
+    
+    // Load session_ids dropdown
+    const sessionIdsResp = await fetch('/api/session_ids');
+    const sessionIds = await sessionIdsResp.json();
+    const sessionIdSelect = document.getElementById('f-session-id');
+    sessionIds.session_ids.forEach(sid => {
+      const opt = document.createElement('option');
+      opt.value = sid; opt.textContent = sid.length > 30 ? sid.substring(0, 30) + '...' : sid;
+      sessionIdSelect.appendChild(opt);
+    });
       const opt = document.createElement('option');
       opt.value = p; opt.textContent = p;
       pathSelect.appendChild(opt);

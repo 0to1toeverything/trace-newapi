@@ -4,3 +4,4 @@ tmp/
 *.log
 *.db
 trace-llm-proxy
+__pycache__

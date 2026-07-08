@@ -176,6 +176,16 @@ def make_filter(opts):
         val = opts.client_ip
         def check_ip(rec):
             return rec.get("client_ip", "") == val
+    if opts.session_id:
+        val = opts.session_id
+        def check_session_id(rec):
+            sid = rec.get("session_id", "")
+            if not sid:
+                body = rec.get("request_body")
+                if isinstance(body, dict):
+                    sid = body.get("session_id", "")
+            return sid == val
+        checks.append(check_session_id)
         checks.append(check_ip)
     if opts.since or opts.until:
         since = parse_timestamp(opts.since) if opts.since else None
@@ -319,6 +329,7 @@ def parse_args(argv=None):
     p.add_argument("--path-re", help="正则匹配路径")
     p.add_argument("--min-duration", type=int, help="最小时长 ms")
     p.add_argument("--max-duration", type=int, help="最大时长 ms")
+    p.add_argument("--session-id", help="session_id 精确匹配")
     p.add_argument("--error", action="store_true", help="有错误信息")
     p.add_argument("--no-error", action="store_true", help="无错误")
     p.add_argument("--min-input-tokens", type=int)
