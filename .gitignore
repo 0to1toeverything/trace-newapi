@@ -1,7 +1,4 @@
 .env
-traces/
 tmp/
 *.log
-*.db
 trace-llm-proxy
-__pycache__

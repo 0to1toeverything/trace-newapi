@@ -19,7 +19,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,23 +49,21 @@ var hopHeaders = []string{
 }
 
 type config struct {
-	ListenAddr          string
-	UpstreamBaseURL     string
-	RequestIDHeader     string
-	MaxCaptureBytes     int64
-	FlushInterval       time.Duration
-	TraceQueueSize      int
-	TraceWorkers        int
-	FileEnabled         bool
-	TraceLogDir         string
-	LangfuseEnabled     bool
-	LangfuseHost        string
-	LangfusePublicKey   string
-	LangfuseSecretKey   string
-	LangfuseEnvironment string
-	AuthHashSalt        string
-	CaptureHeaders      bool
-	RecordAllPaths      bool
+	ListenAddr            string
+	UpstreamBaseURL       string
+	RequestIDHeader       string
+	MaxCaptureBytes       int64
+	FlushInterval         time.Duration
+	TraceQueueSize        int
+	TraceWorkers          int
+	LangfuseEnabled       bool
+	LangfuseHost          string
+	LangfusePublicKey     string
+	LangfuseSecretKey     string
+	LangfuseEnvironment   string
+	AuthHashSalt          string
+	CaptureHeaders        bool
+	RecordAllPaths        bool
 	LangfuseSessionHeader string
 }
 
@@ -75,7 +72,6 @@ type proxyServer struct {
 	upstream  *url.URL
 	proxy     *httputil.ReverseProxy
 	http      *http.Client
-	fileSink  *fileSink
 	lfSink    *langfuseSink
 	recorder  *traceRecorder
 	startedAt time.Time
@@ -157,8 +153,8 @@ func main() {
 		log.Fatalf("init error: %v", err)
 	}
 
-	log.Printf("trace-llm-proxy listening on %s, upstream=%s, file=%t, langfuse=%t",
-		cfg.ListenAddr, upstream.String(), cfg.FileEnabled, cfg.LangfuseEnabled)
+	log.Printf("trace-llm-proxy listening on %s, upstream=%s, langfuse=%t",
+		cfg.ListenAddr, upstream.String(), cfg.LangfuseEnabled)
 
 	if err := http.ListenAndServe(cfg.ListenAddr, server); err != nil {
 		log.Fatalf("server stopped: %v", err)
@@ -177,23 +173,21 @@ func loadConfig() (config, error) {
 	}
 
 	return config{
-		ListenAddr:          envString("LISTEN_ADDR", defaultListenAddr),
-		UpstreamBaseURL:     strings.TrimRight(envString("UPSTREAM_BASE_URL", defaultUpstreamBaseURL), "/"),
-		RequestIDHeader:     envString("TRACE_REQUEST_ID_HEADER", defaultRequestIDHeader),
-		MaxCaptureBytes:     maxCapture,
-		FlushInterval:       flushInterval,
-		TraceQueueSize:      envInt("TRACE_QUEUE_SIZE", defaultTraceQueueSize),
-		TraceWorkers:        envInt("TRACE_WORKERS", defaultTraceWorkers),
-		FileEnabled:         envBool("TRACE_FILE_ENABLED", true),
-		TraceLogDir:         envString("TRACE_LOG_DIR", "/app/traces"),
-		LangfuseEnabled:     lfEnabled,
-		LangfuseHost:        lfHost,
-		LangfusePublicKey:   lfPublic,
-		LangfuseSecretKey:   lfSecret,
-		LangfuseEnvironment: envString("LANGFUSE_ENVIRONMENT", envString("APP_ENV", "production")),
-		AuthHashSalt:        os.Getenv("TRACE_AUTH_HASH_SALT"),
-		CaptureHeaders:      envBool("TRACE_CAPTURE_HEADERS", false),
-		RecordAllPaths:      envBool("TRACE_RECORD_ALL_PATHS", false),
+		ListenAddr:            envString("LISTEN_ADDR", defaultListenAddr),
+		UpstreamBaseURL:       strings.TrimRight(envString("UPSTREAM_BASE_URL", defaultUpstreamBaseURL), "/"),
+		RequestIDHeader:       envString("TRACE_REQUEST_ID_HEADER", defaultRequestIDHeader),
+		MaxCaptureBytes:       maxCapture,
+		FlushInterval:         flushInterval,
+		TraceQueueSize:        envInt("TRACE_QUEUE_SIZE", defaultTraceQueueSize),
+		TraceWorkers:          envInt("TRACE_WORKERS", defaultTraceWorkers),
+		LangfuseEnabled:       lfEnabled,
+		LangfuseHost:          lfHost,
+		LangfusePublicKey:     lfPublic,
+		LangfuseSecretKey:     lfSecret,
+		LangfuseEnvironment:   envString("LANGFUSE_ENVIRONMENT", envString("APP_ENV", "production")),
+		AuthHashSalt:          os.Getenv("TRACE_AUTH_HASH_SALT"),
+		CaptureHeaders:        envBool("TRACE_CAPTURE_HEADERS", false),
+		RecordAllPaths:        envBool("TRACE_RECORD_ALL_PATHS", false),
 		LangfuseSessionHeader: envString("LANGFUSE_SESSION_HEADER", "X-Langfuse-Session-Id"),
 	}, nil
 }
@@ -206,12 +200,6 @@ func newProxyServer(cfg config, upstream *url.URL) (*proxyServer, error) {
 		startedAt: time.Now(),
 	}
 
-	if cfg.FileEnabled {
-		s.fileSink = &fileSink{dir: cfg.TraceLogDir}
-		if err := os.MkdirAll(cfg.TraceLogDir, 0750); err != nil {
-			return nil, fmt.Errorf("create TRACE_LOG_DIR: %w", err)
-		}
-	}
 	if cfg.LangfuseEnabled {
 		s.lfSink = &langfuseSink{
 			host:      cfg.LangfuseHost,
@@ -220,7 +208,7 @@ func newProxyServer(cfg config, upstream *url.URL) (*proxyServer, error) {
 			client:    s.http,
 		}
 	}
-	if s.fileSink != nil || s.lfSink != nil {
+	if s.lfSink != nil {
 		s.recorder = newTraceRecorder(s, cfg.TraceQueueSize, cfg.TraceWorkers)
 	}
 
@@ -262,6 +250,7 @@ func (s *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ClientIP:           clientIP(r),
 		UserAgent:          r.UserAgent(),
 		AuthHash:           hashAuth(r.Header.Get("Authorization"), s.cfg.AuthHashSalt),
+		SessionID:          r.Header.Get(s.cfg.LangfuseSessionHeader),
 		RequestContentType: r.Header.Get("Content-Type"),
 		ProviderMetadata:   map[string]string{},
 		Extra:              map[string]interface{}{"proxy": "trace-llm-proxy"},
@@ -287,7 +276,6 @@ func (s *proxyServer) health(w http.ResponseWriter) {
 		"started_at": s.startedAt.UTC().Format(time.RFC3339Nano),
 		"upstream":   s.upstream.String(),
 		"langfuse":   s.cfg.LangfuseEnabled,
-		"file":       s.cfg.FileEnabled,
 	}
 	if s.recorder != nil {
 		body["trace_queue_depth"] = s.recorder.Depth()
@@ -385,11 +373,6 @@ func (s *proxyServer) finishRecord(rec *traceRecord, errMsg string) {
 
 	if !s.cfg.RecordAllPaths && !isLLMPath(rec.Path) {
 		return
-	}
-	if s.fileSink != nil {
-		if err := s.fileSink.Write(rec); err != nil {
-			log.Printf("file sink error trace_id=%s: %v", rec.TraceID, err)
-		}
 	}
 	if s.lfSink != nil {
 		if err := s.lfSink.Send(rec, s.cfg.LangfuseEnvironment); err != nil {
@@ -494,36 +477,6 @@ func withTraceRecord(ctx context.Context, rec *traceRecord) context.Context {
 func traceRecordFrom(ctx context.Context) *traceRecord {
 	rec, _ := ctx.Value(traceRecordKey).(*traceRecord)
 	return rec
-}
-
-type fileSink struct {
-	dir string
-	mu  sync.Mutex
-}
-
-func (s *fileSink) Write(rec *traceRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := os.MkdirAll(s.dir, 0750); err != nil {
-		return err
-	}
-	name := "trace-" + time.Now().UTC().Format("20060102") + ".ndjson"
-	path := filepath.Join(s.dir, name)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	b, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
-		return err
-	}
-	return nil
 }
 
 type langfuseSink struct {
@@ -796,12 +749,43 @@ func fillRequestSummary(rec *traceRecord) {
 			rec.SessionID = sid
 		}
 	}
-	if rec.SessionID == "" {
-		rec.SessionID = rec.AuthHash
+	if rec.SessionID == "" && rec.AuthHash != "" {
+		rec.SessionID = computeSessionID(rec.AuthHash, body)
 	}
 	if stream, ok := body["stream"].(bool); ok {
 		rec.Stream = &stream
 	}
+}
+
+// computeSessionID derives a stable conversation ID when the client does not
+// provide one. Multi-turn chat requests keep the same first user message, so
+// auth + model + that message groups them into one Langfuse session.
+func computeSessionID(authHash string, body map[string]any) string {
+	model, _ := body["model"].(string)
+	fingerprint := ""
+
+	if messages, ok := body["messages"].([]any); ok {
+		for _, item := range messages {
+			message, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if role, _ := message["role"].(string); role != "user" {
+				continue
+			}
+			if content, ok := message["content"].(string); ok {
+				fingerprint = content
+			}
+			break
+		}
+	}
+	if fingerprint == "" {
+		fingerprint = "non-chat"
+	}
+
+	payload := strings.Join([]string{authHash, model, fingerprint}, "|")
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
 }
 
 func fillResponseSummary(rec *traceRecord) {

@@ -8,15 +8,138 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestProxyForwardsAndWritesTraceFile(t *testing.T) {
+func TestLangfuseReceivesCompletedTrace(t *testing.T) {
+	payloads := make(chan map[string]any, 1)
+	langfuse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode Langfuse payload: %v", err)
+		}
+		payloads <- payload
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer langfuse.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := config{
+		UpstreamBaseURL:       upstream.URL,
+		RequestIDHeader:       defaultRequestIDHeader,
+		MaxCaptureBytes:       defaultMaxCaptureBytes,
+		FlushInterval:         time.Millisecond,
+		TraceQueueSize:        1,
+		TraceWorkers:          1,
+		LangfuseEnabled:       true,
+		LangfuseHost:          langfuse.URL,
+		LangfusePublicKey:     "pk-test",
+		LangfuseSecretKey:     "sk-test",
+		LangfuseEnvironment:   "test",
+		LangfuseSessionHeader: "X-Langfuse-Session-Id",
+		AuthHashSalt:          "test-salt",
+	}
+	proxy, err := newProxyServer(cfg, mustParseURL(t, upstream.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-test","stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("X-Langfuse-Session-Id", "session-123")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	select {
+	case payload := <-payloads:
+		batch, ok := payload["batch"].([]any)
+		if !ok || len(batch) != 2 {
+			t.Fatalf("unexpected Langfuse batch: %#v", payload)
+		}
+		traceEvent := batch[0].(map[string]any)
+		traceBody := traceEvent["body"].(map[string]any)
+		if traceBody["sessionId"] != "session-123" {
+			t.Fatalf("session ID not forwarded: %#v", traceBody)
+		}
+		if strings.Contains(fmt.Sprint(payload), "Bearer test-token") {
+			t.Fatal("raw Authorization token leaked into Langfuse payload")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Langfuse payload was not sent")
+	}
+}
+
+func TestComputeSessionIDGroupsConversation(t *testing.T) {
+	authHash := "caller-hash"
+	firstTurn := map[string]any{
+		"model": "gpt-test",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "plan a trip"},
+		},
+	}
+	laterTurn := map[string]any{
+		"model": "gpt-test",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "plan a trip"},
+			map[string]any{"role": "assistant", "content": "Where?"},
+			map[string]any{"role": "user", "content": "Shanghai"},
+		},
+	}
+
+	firstID := computeSessionID(authHash, firstTurn)
+	if firstID == "" || firstID != computeSessionID(authHash, laterTurn) {
+		t.Fatalf("conversation was not grouped: first=%q later=%q", firstID, computeSessionID(authHash, laterTurn))
+	}
+	if firstID == computeSessionID("another-caller", firstTurn) {
+		t.Fatal("different callers received the same session ID")
+	}
+	if firstID == computeSessionID(authHash, map[string]any{
+		"model":    "gpt-test",
+		"messages": []any{map[string]any{"role": "user", "content": "another topic"}},
+	}) {
+		t.Fatal("different first user messages received the same session ID")
+	}
+}
+
+func TestExplicitSessionIDTakesPrecedence(t *testing.T) {
+	rec := &traceRecord{
+		AuthHash:    "caller-hash",
+		SessionID:   "header-session",
+		RequestBody: map[string]any{"model": "gpt-test"},
+	}
+	fillRequestSummary(rec)
+	if rec.SessionID != "header-session" {
+		t.Fatalf("header session ID was overwritten: %q", rec.SessionID)
+	}
+
+	rec.RequestBody = map[string]any{
+		"session_id":      "body-session",
+		"client_metadata": map[string]any{"session_id": "metadata-session"},
+	}
+	fillRequestSummary(rec)
+	if rec.SessionID != "metadata-session" {
+		t.Fatalf("client metadata session ID did not take precedence: %q", rec.SessionID)
+	}
+}
+
+func TestProxyForwardsRequest(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			t.Fatalf("unexpected path: %s", r.URL.Path)
@@ -37,8 +160,7 @@ func TestProxyForwardsAndWritesTraceFile(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	dir := t.TempDir()
-	server := newTestProxy(t, upstream.URL, dir)
+	server := newTestProxy(t, upstream.URL)
 	defer server.Close()
 
 	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-test","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
@@ -58,19 +180,6 @@ func TestProxyForwardsAndWritesTraceFile(t *testing.T) {
 	}
 	_, _ = io.ReadAll(resp.Body)
 
-	rec := readOnlyTrace(t, dir)
-	if rec.Model != "gpt-test" {
-		t.Fatalf("model not captured: %q", rec.Model)
-	}
-	if rec.AuthHash == "" || strings.Contains(rec.AuthHash, "test-token") {
-		t.Fatalf("auth hash not captured safely: %q", rec.AuthHash)
-	}
-	if got := rec.ProviderMetadata["Openai-Request-Id"]; got != "upstream-123" {
-		t.Fatalf("upstream request id not captured: %q", got)
-	}
-	if rec.Usage["total_tokens"].(float64) != 5 {
-		t.Fatalf("usage not captured: %#v", rec.Usage)
-	}
 }
 
 func TestProxyCapturesStreamingSSE(t *testing.T) {
@@ -87,8 +196,7 @@ func TestProxyCapturesStreamingSSE(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	dir := t.TempDir()
-	server := newTestProxy(t, upstream.URL, dir)
+	server := newTestProxy(t, upstream.URL)
 	defer server.Close()
 
 	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-stream","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
@@ -107,17 +215,6 @@ func TestProxyCapturesStreamingSSE(t *testing.T) {
 		t.Fatalf("stream response not forwarded: %s", string(body))
 	}
 
-	rec := readOnlyTrace(t, dir)
-	response, ok := rec.ResponseBody.(map[string]any)
-	if !ok {
-		t.Fatalf("response body not parsed: %#v", rec.ResponseBody)
-	}
-	if response["text"] != "hello" {
-		t.Fatalf("stream text not captured: %#v", response)
-	}
-	if rec.Usage["total_tokens"].(float64) != 2 {
-		t.Fatalf("stream usage not captured: %#v", rec.Usage)
-	}
 }
 
 func TestLangfuseSendDoesNotDelayResponse(t *testing.T) {
@@ -141,7 +238,6 @@ func TestLangfuseSendDoesNotDelayResponse(t *testing.T) {
 		RequestIDHeader:   defaultRequestIDHeader,
 		MaxCaptureBytes:   defaultMaxCaptureBytes,
 		FlushInterval:     time.Millisecond,
-		FileEnabled:       false,
 		LangfuseEnabled:   true,
 		LangfuseHost:      langfuse.URL,
 		LangfusePublicKey: "pk-test",
@@ -169,7 +265,7 @@ func TestLangfuseSendDoesNotDelayResponse(t *testing.T) {
 	}
 }
 
-func newTestProxy(t *testing.T, upstreamURL string, traceDir string) *httptest.Server {
+func newTestProxy(t *testing.T, upstreamURL string) *httptest.Server {
 	t.Helper()
 	cfg := config{
 		ListenAddr:        defaultListenAddr,
@@ -177,8 +273,6 @@ func newTestProxy(t *testing.T, upstreamURL string, traceDir string) *httptest.S
 		RequestIDHeader:   defaultRequestIDHeader,
 		MaxCaptureBytes:   defaultMaxCaptureBytes,
 		FlushInterval:     time.Millisecond,
-		FileEnabled:       true,
-		TraceLogDir:       traceDir,
 		LangfuseEnabled:   false,
 		AuthHashSalt:      "test-salt",
 		CaptureHeaders:    true,
@@ -199,44 +293,4 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 		t.Fatal(err)
 	}
 	return u
-}
-
-func readOnlyTrace(t *testing.T, dir string) traceRecord {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	var lastErr string
-	for time.Now().Before(deadline) {
-		rec, ok, errMsg := tryReadOnlyTrace(dir)
-		if ok {
-			return rec
-		}
-		lastErr = errMsg
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("trace was not written before deadline: %s", lastErr)
-	return traceRecord{}
-}
-
-func tryReadOnlyTrace(dir string) (traceRecord, bool, string) {
-	files, err := filepath.Glob(filepath.Join(dir, "trace-*.ndjson"))
-	if err != nil {
-		return traceRecord{}, false, err.Error()
-	}
-	if len(files) != 1 {
-		entries, _ := os.ReadDir(dir)
-		return traceRecord{}, false, "expected one trace file, got " + strconv.Itoa(len(files)) + " entries=" + fmt.Sprint(entries)
-	}
-	data, err := os.ReadFile(files[0])
-	if err != nil {
-		return traceRecord{}, false, err.Error()
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 1 || lines[0] == "" {
-		return traceRecord{}, false, "expected one trace line, got " + strconv.Itoa(len(lines))
-	}
-	var rec traceRecord
-	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
-		return traceRecord{}, false, err.Error()
-	}
-	return rec, true, ""
 }

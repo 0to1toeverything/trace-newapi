@@ -8,9 +8,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/trace-l
 
 FROM alpine:3.20
 
-RUN adduser -D -H appuser \
-    && mkdir -p /app/traces \
-    && chown -R appuser:appuser /app
+RUN adduser -D -H appuser
 
 WORKDIR /app
 COPY --from=build /out/trace-llm-proxy /usr/local/bin/trace-llm-proxy
